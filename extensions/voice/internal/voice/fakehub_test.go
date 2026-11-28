@@ -370,18 +370,6 @@ func (h *fakeHub) listLocked() []proto.Session {
 	return out
 }
 
-// lastExchanges is items from the n-th last user message on (the hub's turns=n).
-func lastExchanges(items []proto.Item, n int) []proto.Item {
-	from := len(items)
-	for k := 0; from > 0 && k < n; {
-		from--
-		if it := items[from]; it.Role == "user" && it.Kind == proto.KindText {
-			k++
-		}
-	}
-	return items[from:]
-}
-
 // take puts a message into its conversation and, unless manual, works on it and answers in the background. The
 // message is in the transcript before it counts as sent (waitSent): a test that answers it by hand cannot get its
 // answer in ahead of it, which no hub does (#6068).

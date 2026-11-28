@@ -50,7 +50,7 @@ The package runs on an extension's token, so it sees what every extension sees:
 
 ## How the port is kept honest
 
-The program is the built-in's code. `tools/portcheck/check.sh` checks it against the persona revision in `port.json`: 59 files are the hub's as they are (imports rewritten), the minimal copies of the hub's private packages (`internal/{channel,transcript,compat,nodeproto,prompts,i18n,lazyre}`) are its declarations byte for byte, `internal/hubapi` is the hub's `proto` types cut down to the fields read (checked to be exactly that), the templates and catalogs are copied byte for byte, and every other file is listed with what changed and why. `tools/portcheck/extract.sh` regenerates the copies; `tools/portcheck/hub-fixtures.sh` regenerates `testdata/hub`, the hub's own encoding of the types read, which `TestHubTypesDecodeHubFixtures` decodes.
+The program is the built-in's code. `tools/portcheck/check.sh` checks it against the persona revision in `port.json`: 57 files are the hub's as they are (imports rewritten), the minimal copies of the hub's private packages (`internal/{channel,transcript,compat,nodeproto,prompts,i18n,lazyre}`) are its declarations byte for byte, `internal/hubapi` is the hub's `proto` types cut down to the fields read (checked to be exactly that), the templates and catalogs are copied byte for byte, and every other file is listed with what changed and why. `tools/portcheck/extract.sh` regenerates the copies; `tools/portcheck/hub-fixtures.sh` regenerates `testdata/hub`, the hub's own encoding of the types read, which `TestHubTypesDecodeHubFixtures` decodes.
 
 ## Development
 

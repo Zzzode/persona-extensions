@@ -47,7 +47,8 @@ type Config struct {
 	Owner string `json:"owner,omitempty"`
 	Notes string `json:"notes,omitempty"`
 	// ArchiveMachine, ArchiveDir are the built-in's call archive settings (#13249), kept so they survive an upgrade
-	// and a rollback. This version writes no archive (archive.go): that needs the hub's file delivery, version 1.1.0.
+	// and a rollback. This version writes no archive (the built-in's archive.go is not ported): that needs the hub's
+	// file delivery, version 1.1.0.
 	ArchiveMachine string `json:"archive_machine,omitempty"`
 	ArchiveDir     string `json:"archive_dir,omitempty"`
 	// Streaming TTS endpoint settings (#17843, tts_config.go): empty TTSURL leaves calls on the upstream's own audio.
@@ -94,7 +95,7 @@ type Form struct {
 	InputRate    int      `json:"input_rate"`
 	Owner        string   `json:"owner"`
 	Notes        string   `json:"notes"`
-	// ArchiveMachine, ArchiveDir: Config's (archive.go).
+	// ArchiveMachine, ArchiveDir: Config's (no archive is written: version 1.1.0).
 	ArchiveMachine string `json:"archive_machine"`
 	ArchiveDir     string `json:"archive_dir"`
 	// Streaming TTS endpoint settings (#17843, tts_config.go).
@@ -172,7 +173,6 @@ type Provider struct {
 	// The credential, sent as Authorization: Bearer: the extension's secret "key". (The built-in's key_file,
 	// key_command and ssh were hub.json's only.)
 	Key string `json:"key,omitempty"`
-	SSH string `json:"ssh,omitempty"`
 	// Models offered; empty lists the service's own (live: GET <url>/models) or the dialect's default.
 	Models       []string `json:"models,omitempty"`
 	DefaultModel string   `json:"default_model,omitempty"`

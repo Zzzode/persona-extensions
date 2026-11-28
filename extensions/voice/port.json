@@ -1,5 +1,5 @@
 {
-  "source": "b76a70f01a6860b21d17e4e199b68401b5e186d1",
+  "source": "532cbe7c267f7b0b1aa0e4c8f602c7fb46a8e74d",
   "imports": {
     "github.com/nwverse/persona/server/internal/channel": "github.com/nwverse/persona-extensions/extensions/voice/internal/channel",
     "github.com/nwverse/persona/server/internal/compat": "github.com/nwverse/persona-extensions/extensions/voice/internal/compat",
@@ -102,20 +102,12 @@
       "dst": "internal/voice/runs.go"
     },
     {
-      "src": "server/internal/modules/voice/session.go",
-      "dst": "internal/voice/session.go"
-    },
-    {
       "src": "server/internal/modules/voice/session_app.go",
       "dst": "internal/voice/session_app.go"
     },
     {
       "src": "server/internal/modules/voice/session_handover.go",
       "dst": "internal/voice/session_handover.go"
-    },
-    {
-      "src": "server/internal/modules/voice/session_lines.go",
-      "dst": "internal/voice/session_lines.go"
     },
     {
       "src": "server/internal/modules/voice/session_speak.go",
@@ -448,14 +440,9 @@
   ],
   "changed": [
     {
-      "src": "server/internal/modules/voice/archive.go",
-      "dst": "internal/voice/archive.go",
-      "why": "The call archive is not written in 1.0.0: it went through POST /api/v1/machines/{mid}/files/write, which no extension scope opens (#17851). What session.go and session_lines.go call is kept and does nothing (keep, archive, startArchive); the settings stay (needs 1.1.0's file delivery)."
-    },
-    {
       "src": "server/internal/modules/voice/archive_test.go",
       "dst": "internal/voice/archive_test.go",
-      "why": "Replaced by TestNoArchiveIsWrittenYet: with archive_machine set nothing is kept and the hub's file routes are never asked (the built-in's write, retry and file-name tests are for code not ported)."
+      "why": "Replaced by TestNoArchiveIsWrittenYet: with archive_machine set the hub's file routes are never asked and the settings stay (the built-in's write, retry and file-name tests are for code not ported)."
     },
     {
       "src": "server/internal/modules/voice/asks_test.go",
@@ -495,7 +482,7 @@
     {
       "src": "server/internal/modules/voice/fakehub_test.go",
       "dst": "internal/voice/fakehub_test.go",
-      "why": "The fake hub sends agent.changed to the plugins' links as nwverse/persona#17894's hub does (a state change, with ended when the conversation leaves working; a turn's end; a card raised or answered; never a line), instead of serving /api/v1/ws. No …/live, /channels or files routes: any route the program does not call is answered 403 and noted (otherRoutes), as a scoped token's would be."
+      "why": "The fake hub sends agent.changed to the plugins' links as nwverse/persona#17894's hub does (a state change, with ended when the conversation leaves working; a turn's end; a card raised or answered; never a line), instead of serving /api/v1/ws. No …/live, /channels or files routes, nor the socket's backlog (lastExchanges): any route the program does not call is answered 403 and noted (otherRoutes), as a scoped token's would be."
     },
     {
       "src": "server/internal/modules/voice/hub.go",
@@ -540,7 +527,7 @@
     {
       "src": "server/internal/modules/voice/plugin.go",
       "dst": "internal/voice/plugin.go",
-      "why": "Run is the SDK's ext.Main with Program: initialize gives the settings, secrets, hub URL and token, and locale (start); agent.changed goes to the link; the API is served on the hub's socket by the SDK, 503 until initialize. No PERSONA_* environment, no socket of its own (osproc, identity), no archive bookkeeping."
+      "why": "Run is the SDK's ext.Main with Program: initialize gives the settings, secrets, hub URL and token, and locale (start); agent.changed goes to the link; the API is served on the hub's socket by the SDK, 503 until initialize. Every call and transcription job ends with initialize's context (callContext), endOpenCalls cancels the calls open, and a socket asked for once it ended is 503 (stopping). No PERSONA_* environment, no socket of its own (osproc, identity), no archive bookkeeping."
     },
     {
       "src": "server/internal/modules/voice/runs_test.go",
@@ -551,6 +538,16 @@
       "src": "server/internal/modules/voice/send.go",
       "dst": "internal/voice/send.go",
       "why": "A send a meeting's room refuses with 409 meeting_ended ends the call as not_meeting_room."
+    },
+    {
+      "src": "server/internal/modules/voice/session.go",
+      "dst": "internal/voice/session.go",
+      "why": "The call archive's plumbing is gone (the kept lines, the archive taken at shutdown): 1.0.0 writes none (archive.go not ported)."
+    },
+    {
+      "src": "server/internal/modules/voice/session_lines.go",
+      "dst": "internal/voice/session_lines.go",
+      "why": "The call archive's plumbing is gone: a finished line is no longer kept for an archive (archive.go not ported)."
     },
     {
       "src": "server/internal/modules/voice/session_upstream.go",
@@ -580,12 +577,12 @@
     {
       "src": "server/internal/modules/voice/transcribe.go",
       "dst": "internal/voice/transcribe.go",
-      "why": "The fake dialect is gone: only a live upstream transcribes, and interim captions are said once granted."
+      "why": "The fake dialect is gone: only a live upstream transcribes, and interim captions are said once granted. A job's context ends with the extension's (callContext), and a job asked for once it ended is 503."
     },
     {
       "src": "server/internal/modules/voice/transcribe_job.go",
       "dst": "internal/voice/transcribe_job.go",
-      "why": "The fake dialect's transcript (PERSONA_VOICE_FAKE_TRANSCRIPT, trFake) is gone."
+      "why": "The fake dialect's transcript (PERSONA_VOICE_FAKE_TRANSCRIPT, trFake) is gone. The job's loop, and its wait for the start frame, end when the job's context does (the extension stops): readManager returns then without a frame, so the built-in's loop would have gone on ticking."
     },
     {
       "src": "server/internal/modules/voice/transcribe_job_test.go",
@@ -634,7 +631,7 @@
     },
     {
       "dst": "internal/voice/program_test.go",
-      "why": "TestCallReconnectsAgainstStandIn and TestProgramBeforeAndAtInitialize: the program as the hub runs it, over the process protocol, against the fake hub and upstream."
+      "why": "TestCallReconnectsAgainstStandIn and TestProgramBeforeAndAtInitialize: the program as the hub runs it, over the process protocol, against the fake hub and upstream. TestCancellingInitializeEndsOpenCalls and TestCancellingInitializeEndsTranscriptionJobs: initialize's context ending ends every call and job (quiet ones, ones opening meanwhile), their listeners and sockets, and later sockets are 503."
     },
     {
       "dst": "internal/voice/uplink_test.go",
@@ -674,6 +671,10 @@
     }
   ],
   "dropped": [
+    {
+      "src": "server/internal/modules/voice/archive.go",
+      "why": "The call archive (#13249) is not written in 1.0.0: it went through POST /api/v1/machines/{mid}/files/write, which no extension scope opens (#17851). archive_machine and archive_dir stay in the form (needs 1.1.0's file delivery); session.go and session_lines.go no longer call it."
+    },
     {
       "src": "server/internal/modules/voice/fake.go",
       "why": "The fake dialect (hub.json only, never the settings form)."

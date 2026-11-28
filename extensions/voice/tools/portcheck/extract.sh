@@ -24,7 +24,7 @@ one() { # one <source package> <copy> <package name> [package clause]
   consumers=$consumers:internal/$to
 }
 one channel channel channel
-one transcript transcript transcript
+PORT_EXCLUDE=clipped one transcript transcript transcript # clipped: only a local name of the voice code selects it
 one compat compat compat
 one nodeproto nodeproto nodeproto
 one prompts prompts prompts

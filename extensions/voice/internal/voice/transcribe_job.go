@@ -190,6 +190,10 @@ func (j *trJob) run() {
 			j.fromSession(r)
 		case <-tick.C:
 			j.tick()
+		case <-j.ctx.Done():
+			// The extension stops (its context is the job's, plugin.go callContext): readManager returns without a
+			// frame, so the loop ends here, and cleanup closes the sessions and the manager's socket.
+			j.over, j.outcome = true, "the extension stopped"
 		}
 	}
 }
@@ -264,6 +268,9 @@ func (j *trJob) firstFrame() (extwire.TranscriptionFrame, bool) {
 		return m.f, true
 	case <-t.C:
 		j.fatal(extwire.TEBadFrame, "no start frame in time")
+		return extwire.TranscriptionFrame{}, false
+	case <-j.ctx.Done():
+		j.outcome = "the extension stopped before start"
 		return extwire.TranscriptionFrame{}, false
 	}
 }

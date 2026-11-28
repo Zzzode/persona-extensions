@@ -76,15 +76,15 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 
 // serveTranscriptionWS is GET /transcription/{cid}/ws: one job per connection.
 func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
-	if !pl.transcriptionCaller(w, r) {
+	if !pl.transcriptionCaller(w, r) || pl.stopping(w) {
 		return
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // the extension's own socket, 0600
 	if err != nil {
 		return
 	}
-	c.SetReadLimit(1 << 20) // a reference frame, or a start with the whole glossary
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	c.SetReadLimit(1 << 20)          // a reference frame, or a start with the whole glossary
+	ctx, cancel := pl.callContext(r) // ends with the extension (plugin.go)
 	newTrJob(pl, c, ctx, cancel, i18n.Resolve(r.Header.Get(extwire.HeaderLang))).run()
 }
 

@@ -34,7 +34,8 @@ type Plugin struct {
 	toolless sync.Map
 	calls    atomic.Int64 // the calls taken since it started: a call's id in the log (calllog.go)
 	speaks   atomic.Int64 // the texts read aloud since it started: a read-aloud's id in the log (speak.go)
-	// stop ends with the extension (initialize's ctx); open are the calls under way, ended when the extension stops.
+	// stop ends with the extension (initialize's ctx): every call and transcription job ends with it (callContext);
+	// open are the calls under way, ended when the extension stops (endOpenCalls).
 	stop context.Context
 	open sync.Map // *conversation
 }
@@ -51,6 +52,9 @@ func New(cfg Config, hubURL, hubToken string, logger *log.Logger) *Plugin {
 func (pl *Plugin) logf(format string, args ...any) { pl.logger.Printf(format, args...) }
 
 // endOpenCalls ends the calls still under way as the extension stops: the server does not wait for its WebSockets.
+// Each call's context is the extension's too (callContext), which ends the rest: its read of the app's socket, its
+// runs and its speaker return, and its own deferred close runs (the app's socket, its listener of the hub's events);
+// a call that opens meanwhile is over as it begins.
 func (pl *Plugin) endOpenCalls() {
 	pl.open.Range(func(k, _ any) bool {
 		c := k.(*conversation)
@@ -58,6 +62,26 @@ func (pl *Plugin) endOpenCalls() {
 		c.shutdown()
 		return true
 	})
+}
+
+// callContext is the context of a call or a transcription job: the request's values but not its end (a WebSocket
+// outlives the handler's return), ended with the extension (stop, initialize's ctx), so no call or job outlives it.
+func (pl *Plugin) callContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	unhook := context.AfterFunc(pl.stop, cancel)
+	if pl.stop.Err() != nil {
+		cancel() // over already: AfterFunc would cancel it only on a goroutine of its own, a moment later
+	}
+	return ctx, func() { unhook(); cancel() }
+}
+
+// stopping says whether the extension is stopping: a socket asked for then is answered 503, not taken.
+func (pl *Plugin) stopping(w http.ResponseWriter) bool {
+	if pl.stop.Err() == nil {
+		return false
+	}
+	writeHTTPJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "the voice extension is stopping", "code": "stopping"})
+	return true
 }
 
 // refusesTools: provider id's service refused the function tools (toolless).
@@ -112,6 +136,9 @@ func (pl *Plugin) Handler() http.Handler {
 		writeHTTPJSON(w, http.StatusOK, v)
 	})
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
+		if pl.stopping(w) {
+			return
+		}
 		// Only the hub reaches this socket (the SDK's, 0600), and it has checked the app.
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
@@ -121,7 +148,9 @@ func (pl *Plugin) Handler() http.Handler {
 		// Who is calling, as the hub found it (docs/extensions/extensions.md "The caller on forwarded requests"): the role decides the tools, the
 		// language the words the model is told.
 		role, lang := r.Header.Get(extwire.HeaderRole), i18n.Resolve(r.Header.Get(extwire.HeaderLang))
-		pl.converse(context.WithoutCancel(r.Context()), c, role, lang)
+		ctx, cancel := pl.callContext(r)
+		defer cancel()
+		pl.converse(ctx, c, role, lang)
 	})
 	pl.transcriptionRoutes(mux) // meeting transcription (transcribe.go)
 	return mux

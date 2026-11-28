@@ -22,9 +22,9 @@ func archiveUpstream(t *testing.T, caption, reply string) *fakeUpstream {
 	})
 }
 
-// The package's first version writes no call archive (archive.go): with archive_machine set, a call's lines are kept
-// nowhere, and the hub's file routes (closed to every extension token) are never asked. The settings stay, so an
-// upgrade and a rollback keep them.
+// The package's first version writes no call archive (the built-in's archive.go is not ported): with archive_machine
+// set, a call goes as any other and the hub's file routes (closed to every extension token) are never asked. The
+// settings stay, so an upgrade and a rollback keep them.
 func TestNoArchiveIsWrittenYet(t *testing.T) {
 	const (
 		typed   = "zebra-typed-41 what is on today"
@@ -42,15 +42,6 @@ func TestNoArchiveIsWrittenYet(t *testing.T) {
 	a.send(map[string]any{"type": "text", "text": typed})
 	a.until(func(f map[string]any) bool {
 		return f["type"] == "transcript" && f["role"] == "assistant" && f["text"] == reply
-	})
-	pl.open.Range(func(k, _ any) bool {
-		c := k.(*conversation)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if len(c.kept) != 0 {
-			t.Errorf("the call kept %d lines for an archive", len(c.kept))
-		}
-		return true
 	})
 	_ = a.c.Close(websocket.StatusNormalClosure, "bye")
 	logs.wait("call 1: conversation closed")

@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	proto "github.com/nwverse/persona-extensions/extensions/voice/internal/hubapi"
+	"github.com/nwverse/persona-extensions/extensions/voice/internal/voice/voicetest"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	extwire "github.com/nwverse/persona/sdk/go/wire"
@@ -170,5 +172,155 @@ func TestProgramBeforeAndAtInitialize(t *testing.T) {
 	}
 	if _, err := prog.Init(t.Context(), &ext.Init{InitializeParams: extwire.InitializeParams{Config: json.RawMessage(`[1]`)}}, nil); err == nil {
 		t.Fatal("settings that do not read were taken")
+	}
+}
+
+// startedServer is the program's server initialized with form under ctx (as the SDK's Init does), its API, and a wait
+// for every request to it to have returned (a call's and a job's handler returns once its loops are over).
+func startedServer(t *testing.T, ctx context.Context, form, hubURL string) (*server, *httptest.Server, func(what string)) {
+	t.Helper()
+	s := newServer(log.New(io.Discard, "", 0))
+	if err := s.start(ctx, extwire.InitializeParams{Config: json.RawMessage(form), Secrets: map[string]string{"key": "k"},
+		Hub: extwire.HubInfo{URL: hubURL, Token: "hubtoken", Locale: "en"}}); err != nil {
+		t.Fatal(err)
+	}
+	var inflight sync.WaitGroup
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inflight.Add(1)
+		defer inflight.Done()
+		s.ServeHTTP(w, r)
+	}))
+	t.Cleanup(api.Close)
+	returned := func(what string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { inflight.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: a handler is still running", what)
+		}
+	}
+	return s, api, returned
+}
+
+// When initialize's context ends (the hub stops the extension), every open call ends with it: quiet ones too, which
+// sit in their read of the app's socket. Each closes the app's socket, its runs and speaker end, its listener of the
+// hub's events goes, and none is counted any more. Calls the apps open while it ends are ended as well, and a socket
+// asked for after it is answered 503.
+func TestCancellingInitializeEndsOpenCalls(t *testing.T) {
+	hub := agentHub(t)
+	up := boundUpstream(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, api, returned := startedServer(t, ctx, fmt.Sprintf(`{"url":%q,"models":["m1"]}`, up.url()), hub.server(t).URL)
+	var apps []*app
+	for range 2 {
+		a := dialAt(t, api.URL, boundStart("a1", nil))
+		a.until(ofType("ready"))
+		apps = append(apps, a)
+	}
+	if n := s.pl.active.Load(); n != 2 {
+		t.Fatalf("%d calls open", n)
+	}
+	// More calls dial in while the extension stops.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(api.URL, "http")+"/ws", nil)
+			if err != nil {
+				return // refused: the extension had stopped
+			}
+			defer c.CloseNow()
+			b, _ := json.Marshal(boundStart("a1", nil))
+			_ = c.Write(t.Context(), websocket.MessageText, b)
+			for {
+				if _, _, err := c.Read(t.Context()); err != nil {
+					return // the call ended
+				}
+			}
+		}()
+	}
+	cancel()
+	waitFor(t, "every call to end", func() bool { return s.pl.active.Load() == 0 })
+	wg.Wait() // the late calls' sockets closed, or were refused
+	returned("every call's handler")
+	for i, a := range apps {
+		select {
+		case _, open := <-a.frames:
+			for open {
+				_, open = <-a.frames
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("call %d: the app's socket stays open", i+1)
+		}
+	}
+	s.pl.link.mu.Lock()
+	listeners, subs := len(s.pl.link.listeners), len(s.pl.link.subs)
+	s.pl.link.mu.Unlock()
+	if listeners != 0 || subs != 0 {
+		t.Fatalf("%d listeners, %d watches left", listeners, subs)
+	}
+	open := 0
+	s.pl.open.Range(func(any, any) bool { open++; return true })
+	if open != 0 {
+		t.Fatalf("%d calls still listed open", open)
+	}
+	_, res, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(api.URL, "http")+"/ws", nil)
+	if err == nil || res == nil || res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a call after the stop: %v %v", res, err)
+	}
+}
+
+// A meeting transcription job ends with initialize's context as a call does, and one asked for after it is 503.
+func TestCancellingInitializeEndsTranscriptionJobs(t *testing.T) {
+	trFast(t)
+	live := voicetest.NewLive(t, voicetest.Script{Sentences: trScript})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, api, returned := startedServer(t, ctx, fmt.Sprintf(`{"url":%q,"models":["m1"]}`, live.URL()), "http://127.0.0.1:1")
+	srv := &httptest.Server{URL: api.URL}
+	tc := startTr(t, srv, liveStart())
+	tc.next(extwire.TFReady)
+	cancel()
+	select {
+	case <-tc.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job's socket stays open")
+	}
+	returned("the job's loop")
+	_, res, err := dialTr(t, srv, TranscriptionContribution, http.Header{extwire.HeaderRole: {roleFull}})
+	if err == nil || res == nil || res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a job after the stop: %v %v", res, err)
+	}
+}
+
+// A call's and a job's context ends with the extension's even when no list of open calls holds it (one that begins as
+// endOpenCalls has passed it): one made before the end ends with it, one made after it is over from the start, and
+// neither ends with its request.
+func TestCallContextEndsWithTheExtension(t *testing.T) {
+	stop, end := context.WithCancel(t.Context())
+	pl := New(Config{}, "http://127.0.0.1:1", "", log.New(io.Discard, "", 0))
+	pl.stop = stop
+	reqCtx, reqDone := context.WithCancel(t.Context())
+	r := httptest.NewRequest("GET", "/ws", nil).WithContext(reqCtx)
+	before, cancel := pl.callContext(r)
+	defer cancel()
+	reqDone()
+	if before.Err() != nil {
+		t.Fatal("a call ended with its request")
+	}
+	end()
+	select {
+	case <-before.Done():
+	case <-time.After(time.Second):
+		t.Fatal("a call made before the extension stopped outlives it")
+	}
+	after, cancel2 := pl.callContext(httptest.NewRequest("GET", "/ws", nil))
+	defer cancel2()
+	if after.Err() == nil {
+		t.Fatal("a call made after the extension stopped runs")
 	}
 }
