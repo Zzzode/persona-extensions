@@ -4,7 +4,7 @@
 
 This extension (id `larkx`) reaches Feishu as the user, next to the hub's own `lark-cli` integration (nwverse/persona#1487). It runs [LarkAgentX](https://github.com/cv-cat/LarkAgentX), a Python library for the Feishu web client, as a connector program: the user signs in with a QR code, every message arrives over the web client's long connection, the assistant can send as the user after a confirmation on the phone, and a trigger prefix (`/agent` by default, configurable via `agent_prefix`) or a self-mention in any chat hands a request to the assistant. It is an ordinary connector and channel program (Persona's `docs/connector-protocol.md` and `docs/extensions/channels.md`), so the hub needs no change.
 
-This page describes version 0.4.1. When the manifest shown in the install preview disagrees with this page, the manifest wins.
+This page describes version 0.4.2. When the manifest shown in the install preview disagrees with this page, the manifest wins.
 
 | Extension point | Contribution | Behavior |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ They can be installed together and know nothing of each other. `larkx` does not 
 
 The machine the hub runs on needs Python 3.9 or newer with pip. Install the extension from this market (see [installation](../installation.md)), then:
 
-1. On first start the program downloads LarkAgentX and installs its dependencies, which takes a minute or two. Meanwhile the connector's status reads 正在准备运行环境 ("preparing the runtime"). If it fails, the status says why and asks for Python 3.9+, pip, and access to PyPI (`pypi.org`, `files.pythonhosted.org`) and GitHub (`codeload.github.com`).
+1. On first start the program downloads LarkAgentX and installs its dependencies, which takes a minute or two. Meanwhile the connector reports the `starting` state with 正在准备运行环境 ("preparing the runtime"). If initialization fails, it reports `error` saying why and asks for Python 3.9+, pip, and access to PyPI (`pypi.org`, `files.pythonhosted.org`) and GitHub (`codeload.github.com`).
 2. Open 飞书（LarkAgentX） in the connector settings and scan the QR code with the Feishu app. A code expires after about a minute and is replaced.
 3. Optionally set 站点 (site: Feishu or Lark; changing it needs a new scan) and 分拣规则 (your own triage rules, used instead of the hub's global ones).
 
