@@ -8,8 +8,13 @@
 package entry
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/opsterms"
 )
 
 // Facet is one of the six things the curator is for, plus the people the user deals with (⑤′). They are equal: no
@@ -182,10 +187,34 @@ type Evidence struct {
 	Seq     int    `json:"seq,omitempty"`     // agent session item sequence, when it came from items
 	Speaker string `json:"speaker,omitempty"` // the display name as written
 	Who     string `json:"who,omitempty"`     // WhoSelf, "person:<id>" or "" (unresolved)
-	Role    string `json:"role,omitempty"`    // voice.Role*: user, assistant, agent_draft, bot, other
-	Quote   string `json:"quote"`
+	Role     string `json:"role,omitempty"`  // voice.Role*: user, assistant, agent_draft, bot, other
+	Quote    string `json:"quote,omitempty"` // original words when inline; omitted when externalized to quotes-v3.jsonl
+	QuoteRef string `json:"qr,omitempty"`    // content-addressed key in quotes-v3.jsonl when Quote is externalized
 	// Reported: the line talks about the entry's subject (someone else speaking of a person), not by them.
 	Reported bool `json:"reported,omitempty"`
+	// v0.5 source-authority, attribution, space, and revision provenance fields (all optional for 0.4.3 compatibility).
+	SessionClass   SessionClass     `json:"session_class,omitempty"`
+	Authority      SpeakerAuthority `json:"authority,omitempty"`
+	ReportedBy     string           `json:"reported_by,omitempty"`
+	Workspace      string           `json:"workspace,omitempty"`
+	Space          string           `json:"space,omitempty"`
+	SourceRev      string           `json:"source_rev,omitempty"`
+	MinutesVersion int              `json:"minutes_version,omitempty"`
+}
+
+// HasQuote reports whether ev carries a quote either inline or externalized in quotes-v3.jsonl.
+func (ev Evidence) HasQuote() bool {
+	return ev.Quote != "" || ev.QuoteRef != ""
+}
+
+// QuoteRefFor returns the deterministic, collision-resistant content key for a non-empty quote string
+// stored in the quotes-v3.jsonl sidecar (72-bit truncated SHA-256 encoded as 12 base64url ASCII chars).
+func QuoteRefFor(quote string) string {
+	if quote == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(quote))
+	return base64.RawURLEncoding.EncodeToString(sum[:9])
 }
 
 // Impact is the real check that replaced "≥8 characters" (5.0): which assistant action changes, at which moment,
@@ -340,6 +369,16 @@ type Entry struct {
 	// Leverage is how far and how long the entry reaches, and the principle behind it, as the daily pass read them
 	// (daily/17, leverage.go). Absent on entries read before; the score falls back to the other fields then.
 	Leverage *Leverage `json:"leverage,omitempty"`
+
+	// v0.5 lifecycle-clock, guardrail-exemption, ledger-link, and seed-trust fields (all optional for 0.4.3 compatibility).
+	Clock           ClockKind `json:"clock,omitempty"`
+	GuardrailExempt bool      `json:"guardrail_exempt,omitempty"`
+	LedgerRef       string    `json:"ledger_ref,omitempty"`
+	TrustLevel      string    `json:"trust_level,omitempty"`
+
+	// gen tracks the Copy-on-Write generation of this in-memory Entry pointer (never serialized).
+	// Any mutation when Store.publishedGen > 0 and e.gen <= publishedGen clones the Entry first.
+	gen uint64
 }
 
 // Shown is the text the user sees: their own version when they wrote one.
@@ -402,28 +441,50 @@ var (
 		`|\b[A-Z][A-Z0-9_]{2,}_(KEY|TOKEN|URL|HOST|PORT|DIR|PATH|ENV|HOME|CONFIG|SECRET)\b` +
 		`|\borigin/(main|master)\b|\b(worktree|squash[- ]?merge|cherry-pick|dockerfile|makefile|workflow\.yml)\b`)
 
-	// opsRunbookInfraRe detects concrete hostnames, infra services, agent engines, platform tools and API mechanics.
+	// opsRunbookInfraRe detects generic infra services, agent engines, platform tools and API mechanics. It holds no
+	// deployment-specific names: a deployment's own hosts, private services and internal tools come from its local
+	// ops term list (internal/opsterms), consulted beside these patterns.
 	opsRunbookInfraRe = regexp.MustCompile(`(?i)` +
-		`\b[a-z0-9]+-(wsl|vps|nas|mac|linux|server|node|host|box|vm|prod|staging|ci)\b` +
-		`|localhost:\d+|127\.0\.0\.1|\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b` +
-		`|\b(wsl2?|vps|nas|ec2|s3|rds|k8s|kubernetes|nginx|caddy|systemd|tailscale|wireguard|cloudflare|` +
+		`localhost:\d+|127\.0\.0\.1|\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b` +
+		`|\b(wsl2?|vps|nas|ec2|s3|rds|k8s|kubernetes|nginx|caddy|systemd|vpn|wireguard|cdn|` +
 		`postgres(ql)?|redis|mysql|mongodb|mac\s*mini|ubuntu|debian|centos|alpine|jump[- ]?host|bastion)\b` +
 		`|\b(herdr|orca|tern|paseo|codex|claude\s*code|opencode|cursor|aider|copilot|` +
-		`1password|bitwarden|keychain|email-relay|personad|persona-link|mcp|webhook|oauth|jwt|grpc|websocket|` +
+		`password\s*manager|keychain|personad|persona-link|mcp|webhook|oauth|jwt|grpc|websocket|` +
 		`http\s*[45]\d\d|rate\s*limit|api\s*(key|token|limit|quota|endpoint)|rest\s*api|graphql|cron(tab)?|launchd)\b` +
 		`|\b(task_plan|agent_start|decisions_query|memory_sources|memory\.entries|kb\.update|kb\.read|` +
 		`ask_user|todo_create|enkeep[-_]memory|persona-extensions|testflight|deriveddata|app\s*store\s*connect)\b`)
 
-	// opsRunbookZHRe detects Chinese environment/deployment/CI/quota/platform-mechanism workflow rules.
+	// opsRunbookZHRe detects Chinese concrete environment/deployment/CI/script/quota/platform-mechanism runbooks.
+	// Generic collaboration rules (progress reporting, authorized execution, PR/milestone governance) are excluded so
+	// they pass cleanly into ClassUniversalContract (v0.5 §2.5).
 	opsRunbookZHRe = regexp.MustCompile(`(?i)` +
-		`部署到|放\s*VPS|跑门禁|CI\s*门禁|门禁脚本|定时脚本|定时任务|端口转发|跳板机|容器镜像|镜像升级|` +
-		`轮换密钥|API\s*限流|额度.{0,8}分流|改配置前.{0,6}备份|工作树|合入\s*main|合并\s*PR|推分支|拉取仓库|环境变量|` +
-		`草稿\s*PR|draft\s*pr|合并脚本|squash\s*merge`)
+		`部署到|部署脚本|放\s*VPS|CI\s*门禁|门禁脚本|定时脚本|端口转发|跳板机|容器镜像|镜像升级|` +
+		`轮换密钥|API\s*限流|额度.{0,8}分流|改配置前.{0,6}备份|工作树|推分支|拉取仓库|环境变量|` +
+		`合并脚本|squash\s*merge`)
+
+	// opsScopeInfraRe identifies concrete machine/host/tool/service object scopes (excluding abstract topics such as
+	// general progress reporting or communication norms).
+	opsScopeInfraRe = regexp.MustCompile(`(?i)` +
+		`\b(host|node|server|box|vm|machine|runner|db|redis|pg|postgres|mysql|proxy|gateway|cli|script|service|api|bot)[-_][a-z0-9._-]+\b` +
+		`|主机|节点|服务器|跳板机|测试机|预发机|构建机|容器|数据库|脚本|网关|端口|仓库|镜像|命令行|终端|代理`)
 )
 
-// ClassifyOpsRunbook deterministically reports whether e is a Class C environment/tool ops runbook (0.4.0 §1.3):
-// any tools-facet entry, any entry already tagged ClassOpsRunbook, or any entry whose own text/object names concrete
-// hosts, tools, CLI commands, APIs, repositories or platform-specific workflow mechanics.
+func isConcreteInfraScopeName(name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return false
+	}
+	return opsRunbookCommandRe.MatchString(n) ||
+		opsRunbookInfraRe.MatchString(n) ||
+		opsterms.Match(n) ||
+		opsRunbookZHRe.MatchString(n) ||
+		opsScopeInfraRe.MatchString(n)
+}
+
+// ClassifyOpsRunbook deterministically reports whether e is a Class C environment/tool ops runbook (v0.5 §2.5):
+// any tools-facet entry, any entry explicitly tagged ClassOpsRunbook, or any non-world/non-people entry whose own
+// text or concrete infra object scope binds to specific hosts, CLI commands, scripts, APIs, or deployment mechanics.
+// Pure guardrails and explicit universal contracts without concrete infra bindings return false.
 func ClassifyOpsRunbook(e *Entry) bool {
 	if e == nil {
 		return false
@@ -434,16 +495,28 @@ func ClassifyOpsRunbook(e *Entry) bool {
 	if e.Facet == World || e.Facet == People {
 		return false
 	}
+	if e.MemoryClass == ClassUniversalContract || IsGuardrailExempt(e) {
+		return false
+	}
+	hasGlobal := false
+	hasConcreteInfraScope := false
 	for _, s := range e.Scopes {
-		if s.Kind == ScopeObject && strings.TrimSpace(s.Name) != "" {
-			return true
+		if s.Kind == ScopeGlobal {
+			hasGlobal = true
 		}
+		if s.Kind == ScopeObject && isConcreteInfraScopeName(s.Name) {
+			hasConcreteInfraScope = true
+		}
+	}
+	if hasConcreteInfraScope && !hasGlobal {
+		return true
 	}
 	for _, txt := range e.PayloadTexts() {
 		if strings.TrimSpace(txt) == "" {
 			continue
 		}
-		if opsRunbookCommandRe.MatchString(txt) || opsRunbookInfraRe.MatchString(txt) || opsRunbookZHRe.MatchString(txt) {
+		if opsRunbookCommandRe.MatchString(txt) || opsRunbookInfraRe.MatchString(txt) || opsRunbookZHRe.MatchString(txt) ||
+			opsterms.Match(txt) {
 			return true
 		}
 	}
@@ -472,16 +545,20 @@ const (
 )
 
 // Event is one change to an entry.
+// V == 0 (or < 2) denotes legacy v1 events carrying base64-encoded JSON in Data.
+// V == 2 denotes v2 events carrying minimal raw UTF-8 JSON delta/payload in Patch (Data is never written in v2).
 type Event struct {
-	At     string `json:"at"`
-	Run    string `json:"run,omitempty"`
-	Kind   string `json:"kind"`
-	Entry  string `json:"entry"`
-	Other  string `json:"other,omitempty"`
-	From   string `json:"from,omitempty"`
-	To     string `json:"to,omitempty"`
-	Detail string `json:"detail,omitempty"`
-	Data   []byte `json:"data,omitempty"`
+	V      int             `json:"v,omitempty"`
+	At     string          `json:"at"`
+	Run    string          `json:"run,omitempty"`
+	Kind   string          `json:"kind"`
+	Entry  string          `json:"entry"`
+	Other  string          `json:"other,omitempty"`
+	From   string          `json:"from,omitempty"`
+	To     string          `json:"to,omitempty"`
+	Detail string          `json:"detail,omitempty"`
+	Patch  json.RawMessage `json:"patch,omitempty"`
+	Data   []byte          `json:"data,omitempty"`
 }
 
 // TypeDef is one type in a facet's open type table (5.2, 5.4).

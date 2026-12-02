@@ -1,5 +1,88 @@
 # enkeep-memory changelog
 
+## 0.5.3
+
+- **Managed rulebook curation, Hub SDK alignment, and interactive App UI.**
+  - Synced `sdk/go/` from upstream `nwverse/persona@77592e9cd2` (managed rulebook RPC schemas
+    `assistant.rulebooks.list`, `assistant.entries.write`, `assistant.entries.withdraw`, narrow scope
+    `assistant.entries.write`, and `UIParams.owner_ui_token`) and declared `assistant.entries.write` in
+    `persona-extension.json`.
+  - Added stateless Hub-backed rulebook curation (`internal/rulebook`, `internal/hubapi/ledger_write.go`) with
+    pre-write credential interception, three-tier deduplication and conflict detection, hard line/byte budget
+    enforcement without silent truncation, deterministic Markdown rendering, `event.assistant.entries.changed`
+    cache invalidation, and `rulebook:*` exclusion during daily personal-memory extraction.
+  - Added write actions `enkeep_rule_upsert` and `enkeep_rule_retire` (forwarding `connector.actions.do`'s
+    hub-authenticated `conversation_id` as `caller_session`), read-only `agent_tools` `enkeep_rule_list` and
+    `enkeep_rulebook_render`, and generic batch import subcommand `enkeep-memory rulebook-import` (`-dry` / `-apply`).
+  - Added `persona-view` rulebook management pages (overview, multi-rulebook switcher, grouped active list with
+    line/byte budget bars, create/edit/retire/restore actions forwarding `UIParams.owner_ui_token`, Markdown
+    preview, and archived supersede history chains) while keeping the 5-tab bar invariant and graceful degradation
+    on hubs without the new RPCs or grant.
+- **Resilient weekly `ledger.Map` batching and truncation recovery.**
+  - Tuned `ledger.Map` defaults (`defaultMapBatchSize=15`, `defaultMapMaxTokens=12000`) and added adaptive binary
+    batch splitting with deterministic single-entry (`AccountFromEntryWith`) and compact-only fallbacks on
+    unreadable/truncated JSON replies—preventing infinite `S12b_ledger_map` retry loops while preserving T0
+    `UserEdited` locks, idempotency, refusal handling, and strict propagation of context cancellation and transport
+    errors.
+
+## 0.5.2
+
+- **O(1)-RAM storage, event-log rotation, and hot/cold state tiering.**
+  - Upgraded `events.jsonl` to `EventPatch` delta records (`v: 2`) with buffered streaming appends, automatic 16 MiB
+    gzip archival into `events-archive/` (with 12-month / 256 MiB retention pruning), and O(line) streaming `Replay`
+    and `RewriteEvents` so `Forget` and recovery never read full event logs into memory.
+  - Replaced whole-buffer `state.json` serialization and full `State.Clone()` snapshots with streaming `json.Encoder`
+    atomic saves and Copy-on-Write read projections (`ReadProjection` + `MutateEntry`) while keeping on-disk JSON
+    format 100% compatible.
+  - Added `enkeep-memory compact-state` (with `-dry-run`, `-as-of`, and atomic reversible backup) to separate hot
+    `state.json` from on-demand `done-index.jsonl` and cold `archive/` segments (`digests`, `rejections`, `digs`,
+    `run-reports`, `proposals`, `items`, `entries-cold.jsonl`, and legacy v3 memory backups) with full `Forget`
+    scrubbing across all cold archives.
+  - Added process-level Go memory guardrails (`GOMEMLIMIT` + `GOGC=50`, cgroup-aware soft limits, and cooldown-throttled
+    coarse-grained memory reclamation).
+- **12-stage checkpointed weekly engine, lock decoupling, and concurrency optimizations.**
+  - Replaced the single-shot locked weekly pass with a 12-stage + batch checkpoint state machine
+    (`weekly-checkpoint.json`, `S01_items_age` through `S12_synth_post_weekly` including `S12a_synth`,
+    `S12b_ledger_map`, and `S12c_portrait_refresh`). Each stage/batch commits atomically in order
+    (`FlushEvents` → streaming `Save state.json` → `weekly-checkpoint.json`), resuming exact remaining stages and
+    batches after any crash or restart—including the `S11`→`S12` boundary so `portrait.Refresh` is never skipped.
+  - Introduced a dedicated background write mutex (`runMu`) to strictly serialize background passes (`RunDaily`,
+    `RunWeekly`, `RunFast`, `RunSynth`, `Forget`, `Revalidate`) while releasing the store lock across all HTTP model
+    calls and KB RPCs so foreground UI, `memory.entries`, and explicit tools stay responsive. Merged redundant full
+    `settleAll` scans into targeted `settleSubset` updates.
+  - Accelerated weekly bottlenecks: `mergeClasses` excludes `Dormant` classes, skips unchanged groups via deterministic
+    `State.MergeGroupSigs` SHA-256 signatures, and executes with `<= 4` workers (checkpointing every 5 batches);
+    `reviewImpact` runs with `<= 4` workers (checkpointing every 10 batches); `reconcile` deduplicates `Done` refs,
+    skips non-KB prefixes, queries `kb.get` with 4-way concurrency while strictly protecting memory against transient
+    RPC/timeout errors, and invokes a single streaming `forget`; `autoApply` retains per-proposal WAL durability while
+    batching `state.json` saves every 10 proposals; `kb.forgotten` bursts coalesce over a 5-second debounce window.
+- **Operational pause controls and runtime observability (zero new permissions).**
+  - Relaxed `daily_at` and `weekly_at` regexes to accept `""` (disable automatic scheduling) and added
+    `pause_background` (default `false`) to pause all automatic background scheduling and cleanly checkpoint-pause
+    running passes at the next safe batch boundary while keeping `memory.entries`, UI, manual actions, and explicit
+    on-demand tools 100% available.
+  - Added process memory (`VmRSS`, `VmHWM`, `VmSwap`, `HeapAlloc`, `HeapInuse`, `GOMEMLIMIT`/`GOGC`), hot/cold file
+    size metrics, threshold alerts (`events > 32/64 MiB`, `state > 110/150 MiB`, `VmRSS > 85% softLimit`), weekly
+    checkpoint progress, and pause banners to `enkeep-memory-health`, `enkeep_rerun_status`, and structured per-stage
+    / 5-minute heartbeat logs.
+
+## 0.4.3
+
+- **The hub reads the memory again.** `memory.entries` answers the hub only what it uses: the standing set and the
+  active entries (candidate and dormant ones are dropped by the hub anyway), at most 25,000, cut in the page order past
+  that. With 50,192 entries the pool needed 251 pages of 200; the hub reads at most 250 and threw the whole read away,
+  so no entry of this extension reached a conversation's standing memory or a recall. The standing set, its order and
+  every answered entry are unchanged; `enkeep_rerun_status` reports how many entries were left out and why.
+
+## 0.4.2
+
+- **Faster `memory.entries` paging.** The sorted page pool and its counts are cached per published state snapshot and
+  warmed in the background after each publish, so later pages no longer rescan, re-rank and re-sort the whole store;
+  quotes are formatted only for the entries on the returned page. Cheap eligibility checks now run before the
+  hot-slot and ops-runbook regexes, the cold-start path is skipped once profile, principle and contract sections are
+  all present, and the fast pass saves `state.json` only when something changed. Output, ordering and memory
+  semantics are unchanged.
+
 ## 0.4.1
 
 - **Profile isolation.** Sensitive `profile:cat:*` sections hold only the user's own records; people-facet records stay
