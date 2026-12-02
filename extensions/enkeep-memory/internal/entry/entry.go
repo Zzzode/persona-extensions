@@ -85,7 +85,9 @@ const (
 	ClassCoreProfile       MemoryClass = "core_profile"       // A1: user identity, stage & anti-misread boundaries
 	ClassPrinciple         MemoryClass = "principle"          // A2: cross-scene cognitive & decision principles
 	ClassUniversalContract MemoryClass = "universal_contract" // B: cross-tool universal AI collaboration rules
-	ClassOpsRunbook        MemoryClass = "ops_runbook"        // C: host/tool/command/API/repo/platform runbooks (never global 4 KB)
+	ClassWorkflowPolicy    MemoryClass = "workflow_policy"    // B2 (v0.6): cross-session collaboration/routing policy with decay & supersede chain
+	ClassEnvProcedure      MemoryClass = "env_procedure"      // C (v0.6): host/tool/command/path/repo procedure (recall-only, never global standing)
+	ClassOpsRunbook        MemoryClass = "ops_runbook"        // C (legacy): kept intact for 0.5.4 forward/backward compatibility
 	ClassEntityDossier     MemoryClass = "entity_dossier"     // D1: persistent named entity facts & structural relations
 	ClassEphemeral         MemoryClass = "ephemeral"          // D2: short-lived status/meetings/PR progress (14-30d TTL)
 )
@@ -180,16 +182,16 @@ const (
 
 // Evidence anchors an entry to one line. Quote is the original words, never translated.
 type Evidence struct {
-	Source  string `json:"source"`            // S1…S11
-	Ref     string `json:"ref"`               // "<kind>/<id>" of the unit (a chat, an agent session, a to-do…)
-	Day     string `json:"day"`               // YYYY-MM-DD, local
-	N       int    `json:"n,omitempty"`       // line number in the unit's day
-	Seq     int    `json:"seq,omitempty"`     // agent session item sequence, when it came from items
-	Speaker string `json:"speaker,omitempty"` // the display name as written
-	Who     string `json:"who,omitempty"`     // WhoSelf, "person:<id>" or "" (unresolved)
-	Role     string `json:"role,omitempty"`  // voice.Role*: user, assistant, agent_draft, bot, other
-	Quote    string `json:"quote,omitempty"` // original words when inline; omitted when externalized to quotes-v3.jsonl
-	QuoteRef string `json:"qr,omitempty"`    // content-addressed key in quotes-v3.jsonl when Quote is externalized
+	Source   string `json:"source"`            // S1…S11
+	Ref      string `json:"ref"`               // "<kind>/<id>" of the unit (a chat, an agent session, a to-do…)
+	Day      string `json:"day"`               // YYYY-MM-DD, local
+	N        int    `json:"n,omitempty"`       // line number in the unit's day
+	Seq      int    `json:"seq,omitempty"`     // agent session item sequence, when it came from items
+	Speaker  string `json:"speaker,omitempty"` // the display name as written
+	Who      string `json:"who,omitempty"`     // WhoSelf, "person:<id>" or "" (unresolved)
+	Role     string `json:"role,omitempty"`    // voice.Role*: user, assistant, agent_draft, bot, other
+	Quote    string `json:"quote,omitempty"`   // original words when inline; omitted when externalized to quotes-v3.jsonl
+	QuoteRef string `json:"qr,omitempty"`      // content-addressed key in quotes-v3.jsonl when Quote is externalized
 	// Reported: the line talks about the entry's subject (someone else speaking of a person), not by them.
 	Reported bool `json:"reported,omitempty"`
 	// v0.5 source-authority, attribution, space, and revision provenance fields (all optional for 0.4.3 compatibility).
@@ -375,6 +377,11 @@ type Entry struct {
 	GuardrailExempt bool      `json:"guardrail_exempt,omitempty"`
 	LedgerRef       string    `json:"ledger_ref,omitempty"`
 	TrustLevel      string    `json:"trust_level,omitempty"`
+
+	// v0.6 forward-compatible classification and persisted provenance sets (all omitempty; never mutates 0.5.4 MemoryClass).
+	MemoryClassV06     MemoryClass `json:"memory_class_v06,omitempty"`
+	ObservedSceneTypes []string    `json:"observed_scene_types,omitempty"`
+	ObservedUserWeeks  []string    `json:"observed_user_weeks,omitempty"`
 
 	// gen tracks the Copy-on-Write generation of this in-memory Entry pointer (never serialized).
 	// Any mutation when Store.publishedGen > 0 and e.gen <= publishedGen clones the Entry first.
