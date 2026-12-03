@@ -97,7 +97,7 @@ type heQuestions struct {
 
 func hardevalCmd(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: hardeval build|run|collab-build|collab-run|collab-why|people-delivery|standing|l1-rebuild [flags]")
+		return errors.New("usage: hardeval build|run|collab-build|collab-run|collab-why|people-delivery|standing|l1-rebuild|delivery-replay|f1-audit|eval-report [flags]")
 	}
 	switch args[0] {
 	case "build":
@@ -116,6 +116,12 @@ func hardevalCmd(args []string) error {
 		return hardevalStanding(args[1:])
 	case "l1-rebuild":
 		return hardevalL1Rebuild(args[1:])
+	case "delivery-replay":
+		return hardevalDeliveryReplay(args[1:])
+	case "f1-audit":
+		return hardevalF1Audit(args[1:])
+	case "eval-report":
+		return hardevalEvalReport(args[1:])
 	}
 	return fmt.Errorf("unknown hardeval step %q", args[0])
 }
@@ -367,11 +373,26 @@ type heFilter struct {
 	leak    map[string]bool
 	units   map[string]bool
 	project string
+	sliceBy string // "" or "first_seen" (default) | "ingested_at"
 }
 
 func (f heFilter) entryOut(st *store.State, e *entry.Entry, cutoff string) bool {
-	if f.leak[e.ID] || (cutoff != "" && e.First >= cutoff) {
+	return f.entryOutWithSlice(st, e, cutoff, f.sliceBy)
+}
+
+func (f heFilter) entryOutWithSlice(st *store.State, e *entry.Entry, cutoff, sliceBy string) bool {
+	if f.leak[e.ID] {
 		return true
+	}
+	if cutoff != "" {
+		if e.First >= cutoff {
+			return true
+		}
+		if isIngestedAtSlice(sliceBy) {
+			if d := heEntrySliceDay(e, sliceBy); d != "" && d >= cutoff {
+				return true
+			}
+		}
 	}
 	for _, u := range heUnits(e) {
 		if f.units[u] {
@@ -427,6 +448,15 @@ type heV05Options struct {
 	// SourceState optionally holds the full unsliced state.json when the caller already passed a pre-sliced daySt,
 	// so ledger/portrait EvidenceIDs lookups can still verify original First dates and leak exclusions.
 	SourceState *store.State
+	// PromoteMode is the standing_auto_promote policy ("shadow" | "active") the ledger export runs under, as the
+	// service's memory_source.go does; empty means shadow.
+	PromoteMode string
+	// SliceBy selects entry temporal slicing: "" / "first_seen" (default) or "ingested_at".
+	SliceBy string
+}
+
+func (o heV05Options) policy() ledger.Policy {
+	return ledgerPolicyFor(o.PromoteMode)
 }
 
 func (o heV05Options) enabled() bool {
@@ -593,7 +623,7 @@ func sliceDayState(st *store.State, f heFilter, cutoff string, dropSensitive boo
 	}
 	base := st
 	if cutoff != "" {
-		base = sliceStateBefore(st, cutoff)
+		base = sliceStateBeforeWithMode(st, cutoff, f.sliceBy)
 	}
 	out := &store.State{
 		Version:      base.Version,
@@ -637,7 +667,7 @@ func slicePeopleStateBefore(st *store.State, f heFilter, cutoff string) *store.S
 	}
 	base := st
 	if cutoff != "" {
-		base = sliceStateBefore(st, cutoff)
+		base = sliceStateBeforeWithMode(st, cutoff, f.sliceBy)
 	}
 	out := &store.State{
 		Version:      base.Version,
@@ -761,23 +791,32 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 				continue
 			}
 
-			earliest := earliestEvFirst
-			noteDay := func(raw string) {
-				if d := heDay(raw); d != "" && (earliest == "" || d < earliest) {
-					earliest = d
-				}
-			}
-			noteDay(r.FirstSeen)
-			noteDay(r.ConfirmedAt)
-			for _, d := range r.DistinctDays {
-				noteDay(d)
-			}
-			if earliest == "" && !isConfirmedSeed {
-				noteDay(r.LastEvidenceAt)
-				noteDay(r.LastViolationAt)
-			}
+			// A rule exists from its own FirstSeen on: its text was written then, so older supporting L0 entries
+			// (earliestEvFirst) never date it back. Only an undated rule falls back to its other days.
+			earliest := heDay(r.FirstSeen)
 			if earliest != "" && earliest >= cutoff {
 				continue
+			}
+			if earliest == "" {
+				noteDay := func(raw string) {
+					if d := heDay(raw); d != "" && (earliest == "" || d < earliest) {
+						earliest = d
+					}
+				}
+				noteDay(r.ConfirmedAt)
+				for _, d := range r.DistinctDays {
+					noteDay(d)
+				}
+				if earliest == "" {
+					earliest = earliestEvFirst
+				}
+				if earliest == "" && !isConfirmedSeed {
+					noteDay(r.LastEvidenceAt)
+					noteDay(r.LastViolationAt)
+				}
+				if earliest != "" && earliest >= cutoff {
+					continue
+				}
 			}
 
 			cp := *r
@@ -786,6 +825,11 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 			cp.Categories = slices.Clone(r.Categories)
 			cp.Poles = slices.Clone(r.Poles)
 			cp.DistinctScenes = slices.Clone(r.DistinctScenes)
+			// Hydrated provenance is undated or computed over the full history: keep only what ends before cutoff.
+			cp.HydratedDays = daysBefore(r.HydratedDays, cutoff)
+			cp.HydratedWeeks = isoWeeksBefore(r.HydratedWeeks, cutoff)
+			// Scene types are undated: drop them so CollectRuleProvenance recounts them from the sliced state.
+			cp.HydratedSceneTypes = nil
 
 			var distDays []string
 			for _, d := range r.DistinctDays {
@@ -795,6 +839,14 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 			}
 			daysStripped := len(distDays) < len(r.DistinctDays)
 			cp.DistinctDays = distDays
+			// PromotionBasis carries full-history scene types and quote IDs that CollectRuleProvenance unions in:
+			// keep them only when the promotion it records happened before cutoff on data the slice still has.
+			// Otherwise keep just the method, so shadow still tells a 11-07 auto promotion from a legacy rule.
+			if cp.PromotionBasis != nil {
+				if ca := heDay(r.ConfirmedAt); ca == "" || ca >= cutoff || daysStripped || len(cp.HydratedDays) < len(r.HydratedDays) {
+					cp.PromotionBasis = &ledger.PromotionBasis{Method: r.PromotionBasis.Method}
+				}
+			}
 
 			var violDays []string
 			for _, d := range r.ViolationDays {
@@ -803,17 +855,29 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 				}
 			}
 			var violEvents []ledger.SightingEvent
+			droppedViolIDs := map[string]bool{}
 			for _, ev := range r.ViolationEvents {
 				if f.leak[ev.ID] {
+					droppedViolIDs[ev.ID], droppedViolIDs[ledger.BaseEntryID(ev.ID)] = true, true
 					continue
 				}
 				if dd := heDay(ev.Day); dd != "" && dd >= cutoff {
+					droppedViolIDs[ev.ID], droppedViolIDs[ledger.BaseEntryID(ev.ID)] = true, true
 					continue
 				}
 				violEvents = append(violEvents, ev)
 			}
+			keptViolIDs := map[string]bool{}
+			for _, ev := range violEvents {
+				keptViolIDs[ev.ID], keptViolIDs[ledger.BaseEntryID(ev.ID)] = true, true
+			}
 			var violIDs []string
 			for _, vid := range r.ViolationIDs {
+				// A bare L0 ID is dated by its entry's first day, not by the violation: the violation event's own
+				// day decides, so an old L0 that carries a post-cutoff violation is dropped with it.
+				if droppedViolIDs[vid] && !keptViolIDs[vid] {
+					continue
+				}
 				if excl, _, _ := ledgerSightingExcluded(vid, fullSt, f, cutoff); !excl {
 					violIDs = append(violIDs, vid)
 				}
@@ -850,9 +914,6 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 			cp.CounterEvents = ctrEvents
 			cp.CounterIDs = ctrIDs
 
-			if earliest != "" && (heDay(cp.FirstSeen) == "" || heDay(cp.FirstSeen) >= cutoff) {
-				cp.FirstSeen = earliest
-			}
 			if heDay(cp.LastEvidenceAt) >= cutoff {
 				best := ""
 				for _, d := range distDays {
@@ -883,7 +944,11 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 				cp.EvidenceCount = max(1, len(cp.EvidenceIDs))
 			}
 			if violStripped {
-				cp.ViolationCount = max(len(cp.ViolationEvents), max(len(cp.ViolationDays), len(cp.ViolationIDs)))
+				if len(r.ViolationEvents) > 0 {
+					cp.ViolationCount = max(ledger.UniqueViolationEvents(cp.ViolationEvents), len(cp.ViolationDays))
+				} else {
+					cp.ViolationCount = max(len(cp.ViolationDays), len(cp.ViolationIDs))
+				}
 			}
 			if ctrStripped {
 				cp.CounterCount = max(len(cp.CounterEvents), max(len(cp.CounterDays), len(cp.CounterIDs)))
@@ -891,13 +956,17 @@ func sliceLedgerBefore(ls *ledger.State, fullSt *store.State, f heFilter, cutoff
 			cp.RecentViol14d = ledger.CountRecentViolations(&cp, asOf, ledger.RecentViolationDays)
 
 			if cp.Status == ledger.StatusHard && cp.HardReason == ledger.HardViolationPromoted && violStripped &&
-				cp.ViolationCount < ledger.PromoteHardTotalViol && cp.RecentViol14d < ledger.PromoteHardRecentViol {
+				!ledger.MeetsHardViolationThreshold(&cp, asOf) {
 				cp.Status = ledger.StatusActive
 				cp.HardReason = ""
 			}
-			if cp.Status == ledger.StatusActive && cp.ConfirmedBy == "evidence_auto" && daysStripped &&
-				len(cp.DistinctDays) < ledger.PromoteActiveMinDays && !keptKnownEv {
-				cp.Status = ledger.StatusProposed
+			// An evidence_auto promotion confirmed on/after cutoff had not happened yet; one whose days the slice
+			// stripped below the minimum no longer stands. Either way StandingQualified re-judges it on daySt.
+			if cp.Status == ledger.StatusActive && cp.ConfirmedBy == "evidence_auto" {
+				ca := heDay(r.ConfirmedAt)
+				if (ca != "" && ca >= cutoff) || (daysStripped && len(cp.DistinctDays) < ledger.PromoteActiveMinDays) {
+					cp.Status = ledger.StatusProposed
+				}
 			}
 			out.Rules[cp.ID] = &cp
 			continue
@@ -1083,6 +1152,9 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, day st
 	if fullSt == nil {
 		fullSt = st
 	}
+	if f.sliceBy == "" && v05.SliceBy != "" {
+		f.sliceBy = v05.SliceBy
+	}
 	daySt := sliceDayState(fullSt, f, day, true)
 
 	var extras []memsrc.Extra
@@ -1104,7 +1176,9 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, day st
 	if v05.Ledger != nil {
 		slicedLedger = sliceLedgerBefore(v05.Ledger, fullSt, f, day)
 		if slicedLedger != nil {
-			items := slicedLedger.ExportResidentAsOf(prevDay(day))
+			// Same projection as the service (memory_source.go): the day's time-clean state backs the rule
+			// provenance and the configured policy gates Scheme A standing and Band 0 hot-slot admission.
+			items := slicedLedger.ExportResidentWithPolicy(daySt, prevDay(day), v05.policy())
 			if dropSensitive {
 				filtered := make([]entry.ResidentLedgerItem, 0, len(items))
 				for _, it := range items {

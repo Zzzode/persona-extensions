@@ -24,6 +24,12 @@ import (
 // (YYYY-MM-DD) and evidence lines strictly before cutoff, with Count and Last recomputed so neither entry.Score,
 // entry.Hard nor L1 synthesis can peek at post-cutoff data (unified design §3.2).
 func sliceStateBefore(st *store.State, cutoff string) *store.State {
+	return sliceStateBeforeWithMode(st, cutoff, sliceByFirstSeen)
+}
+
+// sliceStateBeforeWithMode returns a shallow-cloned, time-clean view of st before cutoff (YYYY-MM-DD).
+// Under sliceByIngestedAt, entries with IngestedAt >= cutoff are also excluded (falling back to First when unset).
+func sliceStateBeforeWithMode(st *store.State, cutoff, sliceBy string) *store.State {
 	if st == nil || cutoff == "" {
 		return st
 	}
@@ -49,7 +55,17 @@ func sliceStateBefore(st *store.State, cutoff string) *store.State {
 		if e == nil || (e.First != "" && e.First >= cutoff) {
 			continue
 		}
+		if isIngestedAtSlice(sliceBy) {
+			if d := heEntrySliceDay(e, sliceBy); d != "" && d >= cutoff {
+				continue
+			}
+		}
 		cp := *e
+		// Observed week sets are written over the full history (migrate-v06): drop weeks at or after cutoff.
+		cp.ObservedUserWeeks = isoWeeksBefore(e.ObservedUserWeeks, cutoff)
+		cp.ActiveDays = daysBefore(e.ActiveDays, cutoff)
+		// Observed scene types are undated: rebuild them (and weeks) from the evidence kept below.
+		cp.ObservedSceneTypes = nil
 		if len(e.Evidence) > 0 {
 			var evs []entry.Evidence
 			last := ""
@@ -67,6 +83,10 @@ func sliceStateBefore(st *store.State, cutoff string) *store.State {
 				}
 			}
 			cp.Evidence = evs
+			if len(evs) > 0 {
+				cp.ObservedUserWeeks = slices.Clone(cp.ObservedUserWeeks)
+				entry.AccumulateObservedProvenance(&cp, evs)
+			}
 			if last != "" {
 				cp.Last = last
 			} else if cp.Last >= cutoff {

@@ -236,12 +236,12 @@ func IsFocusContact(c *Contact) bool {
 func DefaultClockKind(kind string, facet Facet, memClass MemoryClass) ClockKind {
 	k := strings.ToLower(strings.TrimSpace(kind))
 
-	// Explicit ephemeral, ops-runbook, or unconfirmed hypothesis markers always take Clock C.
-	if memClass == ClassEphemeral || memClass == ClassOpsRunbook {
+	// Explicit ephemeral, ops-runbook, env-procedure, or unconfirmed hypothesis markers always take Clock C.
+	if memClass == ClassEphemeral || memClass == ClassOpsRunbook || memClass == ClassEnvProcedure {
 		return ClockEphemeral
 	}
 	switch k {
-	case "ephemeral", "ops_runbook", "runbook", "status", "hypothesis", "inferred":
+	case "ephemeral", "ops_runbook", "env_procedure", "runbook", "status", "hypothesis", "inferred":
 		return ClockEphemeral
 	}
 
@@ -383,6 +383,7 @@ const (
 	LedgerKindRule             = "rule"
 	LedgerKindGuardrail        = "guardrail"
 	LedgerKindCognitivePattern = "cognitive_pattern"
+	LedgerKindPrinciple        = "principle" // v0.7: cross-event principle migrated from the overview ([原])
 
 	LedgerStatusProposed = "proposed"
 	LedgerStatusActive   = "active"
@@ -395,7 +396,7 @@ const (
 // so resident compilation and ExitTrace stay free of circular imports (v0.5 §2.2, §6.2, §7.2).
 type ResidentLedgerItem struct {
 	ID              string   `json:"id"`
-	Kind            string   `json:"kind"`                       // rule | guardrail | cognitive_pattern
+	Kind            string   `json:"kind"`                       // rule | guardrail | cognitive_pattern | principle
 	Scope           string   `json:"scope,omitempty"`            // "global" | "project:<name>" | "runtime:<name>"
 	Polarity        string   `json:"polarity,omitempty"`         // act | check | communicate | route
 	Text            string   `json:"text"`                       // full canonical rule wording
@@ -416,6 +417,15 @@ type ResidentLedgerItem struct {
 	LastEvidenceAt  string   `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
 	LastViolationAt string   `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
 	UserEdited      bool     `json:"user_edited,omitempty"`       // T0 user-edited wording lock
+
+	// v0.6 standing qualification, Band 0 hot-slot, conflict, and ranking metadata (all omitempty).
+	StandingDisqualified bool    `json:"standing_disqualified,omitempty"` // I-1: legacy StatusActive failing Scheme A (stays recall/hot-slot only)
+	HotSlotEligible      bool    `json:"hot_slot_eligible,omitempty"`     // I-2/I-3: 7-day Band 0 high-start correction passing all safety & shadow gates
+	RankScore            float64 `json:"rank_score,omitempty"`            // 11-07 tie-breaking rank score (never a promotion threshold)
+	PermissionPolarity   string  `json:"permission_polarity,omitempty"`   // grant_or_relax | restrict_or_verify | neutral
+	SupersedesRuleID     string  `json:"supersedes_rule_id,omitempty"`    // 11-07 conflict-winner chain
+	DemotedByConflict    bool    `json:"demoted_by_conflict,omitempty"`   // loser in 11-07 conflict resolution
+	MemoryClassV06       string  `json:"memory_class_v06,omitempty"`      // universal_contract | workflow_policy | env_procedure | ephemeral
 }
 
 // EffectiveText returns the curated compact wording when present, falling back to full Text.

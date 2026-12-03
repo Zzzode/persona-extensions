@@ -1315,6 +1315,12 @@ type collabResult struct {
 	CasesFile             string                                  `json:"cases_file,omitempty"`
 	ProductionArmIncluded bool                                    `json:"production_arm_included,omitempty"`
 	PairedCI              map[string]map[string]PairedBootstrapCI `json:"paired_ci,omitempty"` // budget → "<arm>_vs_<base>" → CI
+
+	// v0.7 metrics foundation (all omitempty; zero impact on existing 0.6.2 per-incident outputs).
+	DatasetRole string                                 `json:"dataset_role,omitempty"` // dev_ab | frozen_readonly | rolling_holdout
+	SliceBy     string                                 `json:"slice_by,omitempty"`     // first_seen | ingested_at
+	Oracle      *CollabOracleReport                    `json:"oracle,omitempty"`
+	CAR         map[string]map[string]CollabCARMetrics `json:"car,omitempty"` // budget → arm → CAR
 }
 
 const collabDecisionsQueryPrompt = `你是这位用户的主 AI 助手。线上规则提示：涉及具体的人、项目、系统、机器、工具命令或账号，或者要在岔口上替用户选、派活、汇报、验收或问用户之前，先调 decisions_query(tag) 从记忆池查局部规矩、负责人和例外（tag 按空格拆词，所有词以子串同时匹配才命中，结果截断在 3072 字节；用单个实体/工具名如 task_plan、构建机、密码管理器、项目名、人名，或单个场合词如「派活」「汇报」「提问」「开工」「验收」「排期」「配置」「门禁」最容易命中）。
@@ -1420,7 +1426,8 @@ func collabHubPage1WithV05(st *store.State, ov *overview.State, f heFilter, day 
 	return res.Entries
 }
 
-// hubDecisionsQuery matches tags against page-1 entries using the hub's decisions_query rule (entries_sources.go):
+// hubDecisionsQuery is the legacy page-1 matcher (kept for the frozen legacy tests; collab-run's decisions-query-sim
+// arm and people-delivery use hubRecallAll / hubRecallScoped over the hub's complete read). It matches tags against page-1 entries using the hub's decisions_query rule (entries_sources.go):
 // whitespace-split terms, all-terms case-insensitive substring AND across text, subjects, facet and categories,
 // preserving page-1 order (standing + rank) and truncating at maxBytes (3072 B).
 func hubDecisionsQuery(page []memsrc.Entry, tags []string, maxBytes int) string {
@@ -1447,54 +1454,8 @@ func hubDecisionsQuery(page []memsrc.Entry, tags []string, maxBytes int) string 
 	return heFit(lines, maxBytes)
 }
 
-// hubDecisionsQueryScoped simulates hub decisions_query with strict scene-level category gating:
-// an entry with non-empty Categories is returned only when every one of its categories is allowed
-// by allowedCategories (e.g. "relationships" in private 1:1 scenes, empty in group/outbound scenes).
-func hubDecisionsQueryScoped(page []memsrc.Entry, tags, allowedCategories []string, maxBytes int) (string, []memsrc.Entry) {
-	if len(tags) == 0 || maxBytes <= 0 {
-		return "", nil
-	}
-	allowed := map[string]bool{}
-	for _, c := range allowedCategories {
-		if c = strings.ToLower(strings.TrimSpace(c)); c != "" {
-			allowed[c] = true
-		}
-	}
-	matched := map[string]bool{}
-	var lines []string
-	var hits []memsrc.Entry
-	used := 0
-	for _, rawTag := range tags {
-		terms := strings.Fields(strings.ToLower(strings.TrimSpace(rawTag)))
-		if len(terms) == 0 {
-			continue
-		}
-		for _, e := range page {
-			if matched[e.ID] {
-				continue
-			}
-			if !hubEntryCategoriesAllowed(e, allowed) {
-				continue
-			}
-			if !hubEntryMatchesTerms(e, terms) {
-				continue
-			}
-			line := fmt.Sprintf("- [%s] %s", e.ID, e.Text)
-			if used+len(line)+1 > maxBytes {
-				continue
-			}
-			matched[e.ID] = true
-			lines = append(lines, line)
-			hits = append(hits, e)
-			used += len(line) + 1
-		}
-	}
-	if len(lines) == 0 {
-		return "", nil
-	}
-	return strings.Join(lines, "\n") + "\n", hits
-}
-
+// hubEntryCategoriesAllowed is the scene-level category gate: an entry with categories is visible only when every one
+// of them is allowed (relationships in private 1:1 scenes, none in group chat or outbound scenes).
 func hubEntryCategoriesAllowed(e memsrc.Entry, allowed map[string]bool) bool {
 	for _, c := range e.Categories {
 		c = strings.ToLower(strings.TrimSpace(c))
@@ -1610,7 +1571,11 @@ func collabRun(args []string) error {
 	cogDir := fs.String("cogpipe-dir", "", "the old pipeline's injected texts, one <YYYY-MM-DD>.md a build: each incident gets the last one before its day")
 	out := fs.String("out", "", "the directory collab-build wrote")
 	devCasesPath := fs.String("dev-cases", "", "optional path to an independent development-set JSON file (keeps tuning off the frozen holdout set)")
-	holdoutCasesPath := fs.String("holdout-cases", "", "optional frozen holdout collab.json path to verify zero ID overlap when -dev-cases is set")
+	rollingHoldoutPath := fs.String("rolling-holdout-cases", "", "optional path to the rolling holdout JSON file (v0.7 primary acceptance ruler; enforces zero overlap with -holdout-cases/-dev-cases)")
+	holdoutCasesPath := fs.String("holdout-cases", "", "optional frozen holdout collab.json path to verify zero ID overlap when -dev-cases or -rolling-holdout-cases is set")
+	datasetRoleFlag := fs.String("dataset-role", "", "explicit dataset role: dev_ab | frozen_readonly | rolling_holdout (auto-inferred from cases source when empty)")
+	sliceByFlag := fs.String("slice-by", sliceByFirstSeen, "entry temporal slicing field: first_seen (default) | ingested_at")
+	attrPath := fs.String("attribution", "", "optional failure-attribution.json path for Delivery vs CAR decomposition")
 	evalModeFlag := fs.String("eval-mode", evalModeV06, "evaluator mode: legacy (f0c6cbb3 parity) or v06 (frozen v0.6 evaluator with decisions-query-sim default and 4-tier recall)")
 	standingAllocFlag := fs.String("standing-alloc", "", "standing budget allocator for A/B tuning: v05 or v06 (defaults to v05 in legacy mode, v06 in v06 mode)")
 	cmd := fs.String("model-cmd", "claude", "the model command line")
@@ -1621,7 +1586,12 @@ func collabRun(args []string) error {
 	budgets := fs.String("budgets", "1400,4096", "memory budgets in bytes")
 	repeats := fs.Int("repeats", 3, "times each arm answers (and is judged), averaged")
 	recallBytes := fs.Int("recall", 2048, "bytes of recall per incident for the recall arms (recall: the standing set and what the incident's names bring in; recall-noent: the same without the world and people entries)")
+	promoteModeFlag := addPromoteModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	promoteMode, err := resolvePromoteMode(*promoteModeFlag)
+	if err != nil {
 		return err
 	}
 	evalMode, err := parseEvalMode(*evalModeFlag)
@@ -1631,6 +1601,13 @@ func collabRun(args []string) error {
 	standingAlloc, err := parseStandingAlloc(*standingAllocFlag, evalMode)
 	if err != nil {
 		return err
+	}
+	sliceBy, err := parseSliceBy(*sliceByFlag)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*devCasesPath) != "" && strings.TrimSpace(*rollingHoldoutPath) != "" {
+		return errors.New("-dev-cases and -rolling-holdout-cases are mutually exclusive")
 	}
 	armsExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -1659,14 +1636,37 @@ func collabRun(args []string) error {
 		Portrait:               pt,
 		IncludePeoplePortraits: parseIncludePeopleFlag(fs, *includePeopleFlag, *ledgerPath, *portraitPath),
 		SourceState:            st,
+		PromoteMode:            promoteMode,
+		SliceBy:                sliceBy,
 	}
 	casesPath := filepath.Join(*out, "collab.json")
 	casesSource := "holdout"
+	var overlapRefs []string
 	if p := strings.TrimSpace(*devCasesPath); p != "" {
 		casesPath = p
 		casesSource = "dev"
+		if hp := strings.TrimSpace(*holdoutCasesPath); hp != "" {
+			overlapRefs = append(overlapRefs, hp)
+		}
+	} else if p := strings.TrimSpace(*rollingHoldoutPath); p != "" {
+		casesPath = p
+		casesSource = "rolling_holdout"
+		if hp := strings.TrimSpace(*holdoutCasesPath); hp != "" {
+			overlapRefs = append(overlapRefs, hp)
+		}
 	}
-	set, err := loadCollabCases(casesPath, strings.TrimSpace(*holdoutCasesPath))
+	datasetRole, err := parseDatasetRole(*datasetRoleFlag, casesSource)
+	if err != nil {
+		return err
+	}
+	set, err := readCollabSetFile(casesPath)
+	if err != nil {
+		return err
+	}
+	if err := checkDisjointIncidentIDsMulti(set.Incidents, overlapRefs); err != nil {
+		return err
+	}
+	attr, err := loadFailureAttribution(*attrPath)
 	if err != nil {
 		return err
 	}
@@ -1711,6 +1711,8 @@ func collabRun(args []string) error {
 		CasesSource:           casesSource,
 		CasesFile:             filepath.Base(casesPath),
 		ProductionArmIncluded: slices.Contains(armList, armDecisionsQuerySim),
+		DatasetRole:           datasetRole,
+		SliceBy:               sliceBy,
 	}
 	winByID := map[string]string{}
 	segN := map[string]int{}
@@ -1734,6 +1736,7 @@ func collabRun(args []string) error {
 		}
 	}
 	names := collabNames(st)
+	dqPools := newDQPoolCache(os.Stderr)
 	samples := map[string]string{}
 	responses := map[string]map[string]string{}
 	for _, bs := range strings.Split(*budgets, ",") {
@@ -1759,11 +1762,12 @@ func collabRun(args []string) error {
 				dayOv := ov
 				dayNames := names
 				if len(ovs) > 0 {
-					daySt = sliceStateBefore(st, d)
+					daySt = sliceStateBeforeWithMode(st, d, sliceBy)
 					dayOv = collabOverviewFor(ovs, d)
 					dayNames = collabNames(daySt)
 				}
 				dayF := collabDayFilter(byDay[d])
+				dayF.sliceBy = sliceBy
 				mems := collabMemoriesForRun(daySt, dayOv, collabCogFor(cogs, d), dayF, d, budget, v05, standingAlloc)
 				mem, incs := mems[arm], byDay[d]
 				var hubPage []memsrc.Entry
@@ -1778,7 +1782,11 @@ func collabRun(args []string) error {
 					}
 				case armDecisionsQuerySim:
 					mem = mems["resident"]
-					hubPage = collabHubPage1WithV05(daySt, dayOv, dayF, d, budget, v05)
+					// The hub recalls over its complete read of memory.entries (every page), not page 1. Built once
+					// per budget and day, reused across that day's incidents and repeats.
+					hubPage = dqPools.get(bk+"/"+d, func() []memsrc.Entry {
+						return collabHubPoolAllWithV05(daySt, dayOv, dayF, d, budget, v05)
+					})
 				}
 				bytes += len(mem) * len(incs)
 				samples[bk+"/"+arm+"/"+d] = mem
@@ -1792,7 +1800,7 @@ func collabRun(args []string) error {
 						runIncs = slices.Clone(incs)
 						for i := range runIncs {
 							tags := tagsByID[runIncs[i].ID]
-							rec := hubDecisionsQuery(hubPage, tags, decisionsQueryMaxBytes)
+							rec, _ := hubRecallAll(hubPage, tags, decisionsQueryMaxBytes)
 							runIncs[i].Recall = rec
 							runIncs[i].RecallLabel = "decisions_query 返回结果（tag=" + strings.Join(tags, ", ") + "）："
 							if r == 0 {
@@ -1853,6 +1861,12 @@ func collabRun(args []string) error {
 				}
 				res.PairedCI[bk] = ciMap
 			}
+		}
+	}
+	if evalMode == evalModeV06 {
+		res.Oracle = computeCollabRunOracle(res, armList)
+		if attr != nil {
+			res.CAR = computeCollabCARFromAttribution(res, attr)
 		}
 	}
 	for name, v := range map[string]any{"collab-" + *label + ".json": res, "collab-memories-" + *label + ".json": samples,
@@ -1921,8 +1935,15 @@ func collabTable(r collabResult, arms []string) string {
 	fmt.Fprintf(&b, "collaboration evaluation, answer %s, judge %s, memory per incident (the day before), %d incidents × %d repeats\n",
 		r.Model, r.Judge, r.N, r.Repeats)
 	if r.EvalMode != "" || r.StandingAlloc != "" || r.CasesSource != "" {
-		fmt.Fprintf(&b, "evaluator: mode=%s | standing_alloc=%s | cases=%s | production_arm=%v\n",
-			r.EvalMode, r.StandingAlloc, r.CasesSource, r.ProductionArmIncluded)
+		extra := ""
+		if r.DatasetRole != "" {
+			extra += " | role=" + r.DatasetRole
+		}
+		if r.SliceBy != "" && r.SliceBy != sliceByFirstSeen {
+			extra += " | slice_by=" + r.SliceBy
+		}
+		fmt.Fprintf(&b, "evaluator: mode=%s | standing_alloc=%s | cases=%s | production_arm=%v%s\n",
+			r.EvalMode, r.StandingAlloc, r.CasesSource, r.ProductionArmIncluded, extra)
 	}
 	if r.V05 != nil {
 		v := r.V05
@@ -2035,6 +2056,9 @@ func collabTable(r collabResult, arms []string) string {
 					k, ci.N, 100*ci.MeanDelta, 100*ci.CILow, 100*ci.CIHigh, sig)
 			}
 		}
+	}
+	if len(r.CAR) > 0 || (r.Oracle != nil && r.Oracle.Overall.CellCount > 0) {
+		b.WriteString(formatCARAndOracleMarkdown(r.DatasetRole, r.CAR, r.Oracle))
 	}
 	return b.String()
 }
@@ -4040,7 +4064,7 @@ const (
 )
 
 // peopleDeliveryCase defines one deterministic people on-demand delivery check routed through
-// decisions-query-sim (collabHubPage1WithV05 + hubDecisionsQueryScoped).
+// decisions-query-sim (collabHubPoolAllWithV05 + hubRecallScoped: the hub's complete read and ranked recall).
 type peopleDeliveryCase struct {
 	ID                 string   `json:"id"`
 	Day                string   `json:"day,omitempty"` // optional cutoff day YYYY-MM-DD (strictly < Day)
@@ -4145,7 +4169,8 @@ func evaluatePeopleDelivery(st *store.State, ov *overview.State, v05 heV05Option
 			if day != "" {
 				daySt = sliceStateBefore(st, day)
 			}
-			page = collabHubPage1WithV05(daySt, ov, fEmpty, day, b, v05)
+			// The hub scores decisions_query over its complete read of memory.entries, not page 1.
+			page = collabHubPoolAllWithV05(daySt, ov, fEmpty, day, b, v05)
 			pageCache[day] = page
 		}
 
@@ -4162,7 +4187,7 @@ func evaluatePeopleDelivery(st *store.State, ov *overview.State, v05 heV05Option
 		if allowRel {
 			allowedCats = []string{entry.CatRelationships}
 		}
-		text, hits := hubDecisionsQueryScoped(page, c.QueryTags, allowedCats, decisionsQueryMaxBytes)
+		text, hits := hubRecallScoped(page, c.QueryTags, allowedCats, decisionsQueryMaxBytes)
 
 		rawTarget := strings.TrimPrefix(strings.TrimSpace(c.TargetPerson), "person:")
 		wantFactID := "person:fact:" + rawTarget
@@ -4283,7 +4308,12 @@ func collabPeopleDelivery(args []string) error {
 	label := fs.String("label", "v06", "name of this reading")
 	budget := fs.Int("budget", evalBudgetMax, "standing budget in bytes")
 	focusLimit := fs.Int("focus-limit", 0, "Focus roster limit (0 = default)")
+	promoteModeFlag := addPromoteModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	promoteMode, err := resolvePromoteMode(*promoteModeFlag)
+	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(*statePath) == "" || strings.TrimSpace(*casesPath) == "" {
@@ -4315,6 +4345,7 @@ func collabPeopleDelivery(args []string) error {
 		IncludePeoplePortraits: true,
 		FocusLimit:             *focusLimit,
 		SourceState:            st,
+		PromoteMode:            promoteMode,
 	}
 	rep := evaluatePeopleDelivery(st, ov, v05, *budget, cases)
 	md := formatPeopleDeliveryTable(rep)

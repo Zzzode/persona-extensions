@@ -32,6 +32,12 @@
 //	                                       pre-compaction backup and Live Entries SHA-256 verification
 //	enkeep-memory rulebook-import -rulebook SLUG -input FILE [-dry | -apply] [-render-out PATH]
 //	                                       idempotently validate, preview, or import rules into a hub-managed rulebook
+//	enkeep-memory migrate-v06 -state DIR [-dry [-out-dir DIR] | -apply | -rollback] [-promote shadow|active]
+//	                                       idempotent v0.6 migration with a shadow promotion manifest, and the
+//	                                       lossless rollback to 0.5.4 semantics (migrate_v06.go)
+//	enkeep-memory migrate-v07 -state DIR [-dry | -apply] [-report FILE] [-resident-bytes 4096,16384]
+//	                                       deterministic v0.7 overview single-source migration with the shadow
+//	                                       standing diff and the invariant checks (migrate_v07.go)
 package main
 
 import (
@@ -118,6 +124,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "portrait-refresh" {
+		if err := portraitRefreshCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory portrait-refresh:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "page" {
 		if err := pageCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory page:", err)
@@ -128,6 +141,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "hardeval" {
 		if err := hardevalCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory hardeval:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "memprof" {
+		if err := memprofCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory memprof:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "audit-secrets" {
+		if err := auditSecretsCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory audit-secrets:", err)
 			os.Exit(1)
 		}
 		return
@@ -203,6 +230,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "migrate-v05" {
 		if err := migrateV05Cmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v05:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-v06" {
+		if err := migrateV06Cmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v06:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-v07" {
+		if err := migrateV07Cmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v07:", err)
 			os.Exit(1)
 		}
 		return
